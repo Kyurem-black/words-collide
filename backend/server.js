@@ -1,15 +1,21 @@
 // backend/server.js
 
+require('dotenv').config();
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
-const dictionary = require('an-array-of-english-words');
+const checkWord = require('check-word');
+const words = checkWord('en');
+const { Groq } = require('groq-sdk');
+
+const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const aiApprovedWords = new Set();
 
 const app = express();
 const server = http.createServer(app);
 
-const dictionarySet = new Set(dictionary);
+// Using check-word instead of dictionarySet
 
 const io = new Server(server, {
   cors: {
@@ -97,6 +103,8 @@ const startRound = (gameCode) => {
     game.submittedWords = {};
     game.players.forEach(p => {
         p.submittedWords = [];
+        p.rejectedWords = [];
+        p.appealedWords = [];
         p.roundScore = 0;
         p.ready = false;
         p.wantsToPlayAgain = false;
@@ -167,6 +175,8 @@ const createPlayer = (id, name) => ({
     roundScore: 0,
     roundsWon: 0,
     submittedWords: [],
+    rejectedWords: [],
+    appealedWords: [],
     ready: false,
     wantsToPlayAgain: false,
 });
@@ -212,13 +222,74 @@ io.on('connection', (socket) => {
         if (!canFormWord(word, game.letters)) return socket.emit('invalidWord', 'Word contains unavailable letters.');
         if (player.submittedWords.includes(word)) return socket.emit('invalidWord', 'You already submitted that word.');
         
-        if (!dictionarySet.has(word)) {
-            return socket.emit('invalidWord', `'${word.toUpperCase()}' is not a valid word.`);
+        if (!words.check(word) && !aiApprovedWords.has(word)) {
+            if (!player.rejectedWords.includes(word)) {
+                player.rejectedWords.push(word);
+            }
+            return socket.emit('invalidWord', `'${word.toUpperCase()}' is not in the standard dictionary.`);
         }
 
         player.submittedWords.push(word);
         socket.emit('wordValidated', word);
         io.to(gameCode).emit('gameUpdate', getGameStateForClient(game));
+    });
+
+    socket.on('appealWord', async ({ gameCode, word }) => {
+        const game = games[gameCode];
+        const player = game?.players.find(p => p.id === socket.id);
+        if (!game || !player || game.status !== 'round-end') return;
+
+        word = word.toLowerCase().trim();
+        if (player.appealedWords.includes(word)) return;
+        player.appealedWords.push(word);
+        
+        // Optimistic UI could be handled on frontend, here we emit a loading event if needed
+        socket.emit('appealStarted', { word });
+
+        try {
+            const completion = await groq.chat.completions.create({
+                messages: [
+                    {
+                        role: 'system',
+                        content: 'You are an expert Scrabble referee. Determine if the given word is a valid English word. Respond ONLY with YES or NO. No punctuation or explanations.'
+                    },
+                    {
+                        role: 'user',
+                        content: `Is '${word}' a valid English word?`
+                    }
+                ],
+                model: 'llama3-8b-8192',
+                temperature: 0.1,
+            });
+            const answer = completion.choices[0]?.message?.content?.trim().toUpperCase();
+            
+            if (answer === 'YES' || answer.includes('YES')) {
+                aiApprovedWords.add(word);
+                
+                // Add points
+                const points = calculateScore(word);
+                player.roundScore += points;
+                player.totalScore += points;
+                
+                // Remove from rejected, add to submitted
+                player.rejectedWords = player.rejectedWords.filter(w => w !== word);
+                player.submittedWords.push(word);
+                
+                // Update visually if roundWinner changed
+                const [p1, p2] = game.players;
+                if (p1.roundScore > p2.roundScore) game.roundWinner = p1.name;
+                else if (p2.roundScore > p1.roundScore) game.roundWinner = p2.name;
+                else game.roundWinner = 'Tie';
+                
+                socket.emit('appealResult', { word, success: true, points });
+                io.to(gameCode).emit('gameUpdate', getGameStateForClient(game));
+            } else {
+                socket.emit('appealResult', { word, success: false });
+            }
+        } catch (error) {
+            console.error('Groq API Error:', error);
+            socket.emit('appealResult', { word, success: false, error: 'AI validation failed.' });
+        }
     });
 
     socket.on('playerReady', (gameCode) => {

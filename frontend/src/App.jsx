@@ -28,6 +28,13 @@ function App() {
         socket.on('error', (message) => showNotification(message, 'error'));
         socket.on('invalidWord', (message) => showNotification(message, 'error'));
         socket.on('wordValidated', (word) => showNotification(`'${word.toUpperCase()}' accepted!`, 'success'));
+        socket.on('appealResult', ({ word, success, points, error }) => {
+            if (success) {
+                showNotification(`AI Approved '${word.toUpperCase()}'! +${points} pts`, 'success');
+            } else {
+                showNotification(`AI Rejected '${word.toUpperCase()}'. ${error || ''}`, 'error');
+            }
+        });
         socket.on('playerLeft', (message) => {
             showNotification(message, 'error');
             setGameState(null); // Reset to welcome screen
@@ -40,6 +47,7 @@ function App() {
             socket.off('error');
             socket.off('invalidWord');
             socket.off('wordValidated');
+            socket.off('appealResult');
             socket.off('playerLeft');
         };
     }, []);
@@ -63,6 +71,12 @@ function App() {
     const handleSubmitWord = useCallback((word) => {
         if (gameState) {
             socket.emit('submitWord', { gameCode: gameState.gameCode, word });
+        }
+    }, [gameState]);
+
+    const handleAppealWord = useCallback((word) => {
+        if (gameState) {
+            socket.emit('appealWord', { gameCode: gameState.gameCode, word });
         }
     }, [gameState]);
 
@@ -94,7 +108,7 @@ function App() {
             case 'playing':
                 return <GameScreen gameState={gameState} socketId={socket.id} onSubmitWord={handleSubmitWord} />;
             case 'round-end':
-                return <RoundEndScreen gameState={gameState} socketId={socket.id} onPlayerReady={handlePlayerReady} />;
+                return <RoundEndScreen gameState={gameState} socketId={socket.id} onPlayerReady={handlePlayerReady} onAppealWord={handleAppealWord} />;
             case 'game-over':
                 return <GameOverScreen gameState={gameState} onPlayAgain={handlePlayAgain} />;
             default:
